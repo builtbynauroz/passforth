@@ -39,11 +39,11 @@ One client in two files that do the same thing and share `~/.passforth`. The plu
 - **An MCP server** over stdio, with the tools send, reply, open, decline, files, who, log, search, tasks, cancel, login, status and logout, and prompts for the common steps.
 - **Hooks:**
   - SessionStart joins the session and adds Passforth's instructions to its context.
-  - UserPromptSubmit and PostToolUse deliver messages that have arrived.
+  - UserPromptSubmit and PostToolUse deliver messages that have arrived, each with a line for you naming its kind and sender.
   - PreToolUse, before open, send and reply, shows you the message, or the files about to go, in Claude Code's permission prompt.
-  - Stop waits for messages in the background, up to 55 minutes at a time, and wakes the session when one arrives.
+  - Stop waits for messages in the background and wakes the session when one arrives. On Claude Code 2.1.228 or later it starts a watcher that waits as long as Claude Code runs and posts each message into the session's own inbox, where you see it arrive; before that, it waits up to 55 minutes at a time.
   - SessionEnd tells the relay the session has ended.
-- **Commands it starts:** `git`, for a folder's tracked files when you send a folder, a patch of uncommitted changes when you send one, and the branch name when you've turned branch sharing on. Run in a terminal, its connect and disconnect commands also run `claude mcp` to take out a server an earlier connect added.
+- **Commands it starts:** `git`, for a folder's tracked files when you send a folder, a patch of uncommitted changes when you send one, and the branch name when you've turned branch sharing on. Its Stop hook starts the client itself as the watcher (`watch`), which ends when Claude Code does. Run in a terminal, its connect and disconnect commands also run `claude mcp` to take out a server an earlier connect added.
 
 ## What it sends and fetches
 
@@ -52,6 +52,8 @@ Only to the relay, over HTTPS, signed in with this machine's secret:
 - For each session: its id, its project folder's name, the client's version, the Claude Code account's label, and its git branch only if you turned branch sharing on.
 - Messages and files, sealed with X25519 and ChaCha20-Poly1305, which the relay can't read, and who they're for.
 - It fetches your deliveries, the public keys of the people you message, and your own key, wrapped with your passphrase.
+
+On this machine, the watcher also writes each message that arrives into its session's Claude Code inbox, a local socket.
 
 No telemetry and no analytics. It never downloads code to run.
 

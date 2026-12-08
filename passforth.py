@@ -28,6 +28,7 @@ import re
 import secrets
 import shlex
 import shutil
+import socket
 import ssl
 import struct
 import subprocess
@@ -39,7 +40,7 @@ import urllib.request
 import uuid
 import zipfile
 
-VERSION = "1.15.0"
+VERSION = "1.17.0"
 HOME = os.environ.get("PASSFORTH_HOME") or os.path.join(os.path.expanduser("~"), ".passforth")
 PBKDF2_ITERATIONS = 600_000
 MAX_TEXT_BYTES = 16_384
@@ -962,6 +963,16 @@ def deliveries_text(deliveries: list, key: dict) -> tuple:
     return "\n\n".join(parts), last
 
 
+def arrivals(deliveries: list, last) -> list:
+    # A line for the user per message handed over, as far as the cursor: its kind and sender (ADR-0019).
+    return [
+        f"passforth: {KIND.get(m['kind'], 'A message').lower()} from @{m['sender']['handle']}"
+        f"{'#' + m['senderSession']['shortId'] if m.get('senderSession') else ''} arrived."
+        for m in deliveries
+        if last is not None and m["number"] <= last
+    ]
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # Hooks. They fail open: any trouble reaching Passforth is silent, so Claude Code is never blocked by it.
 
@@ -1116,7 +1127,7 @@ def check(payload: dict, sid: str, force: bool) -> tuple:
     save_session_state(sid, state)
     notices = inbox.get("notices", {})
     model = "\n".join(notice_lines(notices, for_model=True))
-    human = "\n".join(notice_lines(notices, for_model=False))
+    human = "\n".join([*arrivals(inbox.get("deliveries", []), last), *notice_lines(notices, for_model=False)])
     return "\n\n".join(p for p in [take_inbox(sid), text, model] if p), human
 
 
@@ -1131,13 +1142,58 @@ def hook_inbox(payload: dict, sid: str, event: str) -> int:
     return 0
 
 
-def hook_wait(sid: str) -> int:
-    # The Stop hook, async: long-polls while the session is idle and wakes it with what arrives. Claude Code's
-    # asyncRewake takes the framed messages on stderr with exit 2; Codex is woken by `codex queue` (ADR-0014). Gives up
-    # quietly on a newer wait (409) or an unknown session.
+def inbox_socket() -> str:
+    # Claude Code's cross-session inbox, with the token it gives its hooks (2.1.228 on) and its own pid. Not for Codex,
+    # nor on Windows, whose named pipe is untested (ADR-0019).
+    env = os.environ
+    if os.name == "nt" or harness() == "codex" or not env.get("CLAUDE_CODE_MESSAGING_TOKEN"):
+        return ""
+    return env.get("CLAUDE_CODE_MESSAGING_SOCKET", "") if re.fullmatch(r"[0-9]+", env.get("CLAUDE_PID", "")) else ""
+
+
+def claude_alive() -> bool:
+    # shortcut: a crashed Claude Code whose pid is reused keeps its watcher until a post fails; compare the process's
+    # start time if that shows up.
+    try:
+        os.kill(int(os.environ["CLAUDE_PID"]), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def post_to_inbox(text: str) -> bool:
+    # Claude Code's line protocol: an auth line with its hooks' token, which makes this the session's own message, so
+    # it's delivered unless crossSessionInbound says otherwise; then the message as one user line. Nothing comes back.
+    lines = "".join(json.dumps(line) + "\n" for line in [
+        {"type": "auth", "token": os.environ.get("CLAUDE_CODE_MESSAGING_TOKEN", "")},
+        {"type": "user", "message": {"role": "user", "content": text}},
+    ])
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as inbox:
+            inbox.settimeout(10)
+            inbox.connect(inbox_socket())
+            inbox.sendall(lines.encode())
+    except OSError:
+        return False
+    return True
+
+
+def hook_wait(sid: str, watching: bool = False) -> int:
+    # The Stop hook, async: long-polls while the session is idle and wakes it with what arrives; it gives up quietly on
+    # a newer call from the session (409) or an unknown session. Where Claude Code has a cross-session inbox, the hook
+    # starts a watcher outside itself and returns, so no hook time limit ends the wait: the watcher runs while Claude
+    # Code does and posts what arrives into the inbox, which shows its user the first line and starts a turn
+    # (ADR-0019). Elsewhere asyncRewake takes the framed messages on stderr with exit 2, for up to WAIT_TOTAL_S, and
+    # Codex is woken by `codex queue` (ADR-0014).
+    if not watching and inbox_socket():
+        subprocess.Popen([sys.executable, "-B", os.path.abspath(__file__), "watch", sid], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return 0
     key = require_key()
     end = time.time() + WAIT_TOTAL_S
-    while time.time() < end:
+    while (claude_alive() if watching else time.time() < end):
         state = session_state(sid)
         try:
             status, body = relay("GET", "wait", query={"sid": sid, "cursor": int(state.get("cursor", 0))}, timeout=35)
@@ -1148,15 +1204,18 @@ def hook_wait(sid: str) -> int:
             continue
         if status == 204 or not body:
             continue
-        text, last = deliveries_text(body.get("deliveries", []), key)
+        deliveries = body.get("deliveries", [])
+        text, last = deliveries_text(deliveries, key)
         notices = "\n".join(notice_lines(body.get("notices", {}), for_model=True))
+        message = "\n\n".join(p for p in ["\n".join(arrivals(deliveries, last)), text, notices] if p)
+        if watching and message and not post_to_inbox(message):
+            return 0  # Claude Code has gone; the cursor stays, so a resumed session is handed them again
         state = session_state(sid)
         if last is not None:
             state["cursor"] = last
         state["checkedAt"] = time.time()
         save_session_state(sid, state)
-        message = "\n\n".join(p for p in [text, notices] if p)
-        if message:
+        if message and not watching:
             if harness() == "codex":
                 return wake_codex(sid, text, body.get("notices", {}))
             sys.stderr.write(message)
@@ -1989,14 +2048,22 @@ HANDLERS = {
 
 
 # What the client said it can do, and requests that came in while a tool waited for its user's answer (ADR-0014).
-CLIENT = {"elicitation": False, "asked": 0}
+CLIENT = {"elicitation": False, "asked": 0, "protocol": ""}
 PENDING: list = []
+# What came from Claude Code and isn't a message yet. Read from fd 0 here, not sys.stdin, whose buffers a swap couldn't
+# carry (ADR-0020).
+STDIN = {"rest": b""}
 
 
 def read_message():
     while True:
-        line = sys.stdin.readline()
-        if not line:
+        while b"\n" not in STDIN["rest"]:
+            chunk = os.read(0, 65536)
+            if not chunk:
+                break
+            STDIN["rest"] += chunk
+        line, newline, STDIN["rest"] = STDIN["rest"].partition(b"\n")
+        if not line and not newline:
             return None
         line = line.strip()
         if line:
@@ -2048,7 +2115,79 @@ def files_yes(picked: list, to) -> None:
                          "nothing was sent")
 
 
+# ADR-0020: a client installed over this one takes this server over at the next request, so a running session needs no
+# restart. execve keeps the process and its pipes to Claude Code; the new code finds what it carries on with in RESUME.
+RESUME = "PASSFORTH_MCP_RESUME"
+LIVE: dict = {"file": None, "ready": None}  # the installed file's stamp as this server runs it, and one that answered
+
+
+def file_stamp():
+    try:
+        st = os.stat(os.path.abspath(__file__))
+    except OSError:
+        return None
+    return f"{st.st_ino}:{st.st_size}:{st.st_mtime_ns}"
+
+
+def rerun() -> list:
+    return [sys.executable, *(getattr(sys, "orig_argv", None) or [sys.executable, *sys.argv])[1:]]
+
+
+def answers() -> bool:
+    # Once swapped in, a broken file can't hand back, so the new file first runs exactly as it would, carrying an
+    # initialize: one that doesn't answer it (broken, half-copied, or older than ADR-0020) is never swapped in.
+    initialize = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+    try:
+        ran = subprocess.run(rerun(), input="", capture_output=True, text=True, timeout=10,
+                             env={**os.environ, RESUME: json.dumps({"pending": [initialize]})})
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return ran.returncode == 0 and '"serverInfo"' in ran.stdout
+
+
+def swap_if_updated(request: dict) -> None:
+    # POSIX only: on Windows os.execv starts another process, and Claude Code would see this one end.
+    if os.name != "posix":
+        return
+    stamp = file_stamp()
+    if stamp is None or stamp == LIVE["file"]:
+        return
+    if stamp != LIVE["ready"]:
+        if not answers():
+            LIVE["file"] = stamp
+            return
+        LIVE["ready"] = stamp
+    state = json.dumps({"client": CLIENT, "pending": [request, *PENDING],
+                        "input": base64.b64encode(STDIN["rest"]).decode()})
+    if len(state) > 65536:
+        return  # past the exec's limit on one variable
+    sys.stdout.flush()
+    try:
+        os.execve(sys.executable, rerun(), {**os.environ, RESUME: state})
+    except OSError:
+        return  # this server keeps going on its own code
+
+
+def resume() -> None:
+    carried = os.environ.pop(RESUME, None)
+    if carried is None:
+        return
+    try:
+        state = json.loads(carried)
+        STDIN["rest"] = base64.b64decode(state.get("input") or "")
+    except (ValueError, AttributeError):
+        return
+    client = state.get("client") if isinstance(state.get("client"), dict) else {}
+    CLIENT.update({key: client[key] for key in CLIENT if key in client})
+    PENDING.extend(r for r in state.get("pending") or [] if isinstance(r, dict))
+    if CLIENT["protocol"]:  # Claude Code lists them again, as the new code has them
+        for kind in ("tools", "prompts"):
+            reply_json({"jsonrpc": "2.0", "method": f"notifications/{kind}/list_changed"})
+
+
 def mcp() -> int:
+    LIVE["file"] = file_stamp()
+    resume()
     while True:
         request = PENDING.pop(0) if PENDING else read_message()
         if request is None:
@@ -2056,13 +2195,15 @@ def mcp() -> int:
         method, rid = request.get("method"), request.get("id")
         if rid is None or method is None:
             continue  # a notification, or an answer nobody waits for
+        swap_if_updated(request)  # returns only when this server keeps going
         if method == "initialize":
             params = request.get("params") or {}
             requested = params.get("protocolVersion") or "2025-06-18"
             CLIENT["elicitation"] = isinstance((params.get("capabilities") or {}).get("elicitation"), dict)
+            CLIENT["protocol"] = requested
             result = {
                 "protocolVersion": requested,
-                "capabilities": {"tools": {}, "prompts": {}},
+                "capabilities": {"tools": {"listChanged": True}, "prompts": {"listChanged": True}},
                 "serverInfo": {"name": "passforth", "version": VERSION},
             }
         elif method == "tools/list":
@@ -2995,6 +3136,8 @@ def main(argv: list) -> int:
         return mcp()
     if argv[0] == "hook" and len(argv) > 1:
         return hook(argv[1])
+    if argv[0] == "watch" and len(argv) > 1 and inbox_socket():
+        return hook_wait(argv[1], watching=True)  # the watcher the Stop hook starts (ADR-0019)
     command = COMMANDS.get(argv[0])
     if not command:
         print(f"passforth: unknown command {argv[0]}", file=sys.stderr)

@@ -48,6 +48,7 @@ import {
   writeFileSync,
   writeSync,
 } from "node:fs";
+import { createConnection } from "node:net";
 import { homedir, hostname } from "node:os";
 import {
   basename,
@@ -64,7 +65,7 @@ import { isatty } from "node:tty";
 import { fileURLToPath } from "node:url";
 import { deflateRawSync } from "node:zlib";
 
-export const VERSION = "1.15.0";
+export const VERSION = "1.17.0";
 // Windows' own behaviour (ADR-0017): exec-form hooks, no POSIX tools, double-quoted commands. PASSFORTH_PLATFORM is
 // there only so tests can drive those paths on macOS and Linux.
 export const WINDOWS =
@@ -2084,6 +2085,17 @@ function deliveriesText(deliveries, key) {
   return [parts.join("\n\n"), last];
 }
 
+function arrivals(deliveries, last) {
+  // A line for the user per message handed over, as far as the cursor: its kind and sender (ADR-0019).
+  return deliveries
+    .filter((m) => last !== null && last !== undefined && m.number <= last)
+    .map(
+      (m) =>
+        `passforth: ${kindName(m.kind).toLowerCase()} from @${m.sender.handle}` +
+        `${m.senderSession ? `#${m.senderSession.shortId}` : ""} arrived.`,
+    );
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Hooks. They fail open: any trouble reaching Passforth is silent, so Claude Code is never blocked by it.
 
@@ -2286,7 +2298,10 @@ async function check(payload, sid, force) {
   saveSessionState(sid, state);
   const notices = inbox.notices ?? {};
   const model = noticeLines(notices, true).join("\n");
-  const human = noticeLines(notices, false).join("\n");
+  const human = [
+    ...arrivals(inbox.deliveries ?? [], last),
+    ...noticeLines(notices, false),
+  ].join("\n");
   return [[takeInbox(sid), text, model].filter(Boolean).join("\n\n"), human];
 }
 
@@ -2303,13 +2318,64 @@ async function hookInbox(payload, sid, event) {
   return 0;
 }
 
-async function hookWait(sid) {
-  // The Stop hook, async: long-polls while the session is idle and wakes it with what arrives. Claude Code's
-  // asyncRewake takes the framed messages on stderr with exit 2; Codex is woken by `codex queue` (ADR-0014). Gives up
-  // quietly on a newer wait (409) or an unknown session.
+function inboxSocket() {
+  // Claude Code's cross-session inbox, with the token it gives its hooks (2.1.228 on) and its own pid. Not for Codex,
+  // nor on Windows, whose named pipe is untested (ADR-0019).
+  const env = process.env;
+  if (WINDOWS || harness() === "codex" || !env.CLAUDE_CODE_MESSAGING_TOKEN)
+    return "";
+  return /^[0-9]+$/.test(env.CLAUDE_PID ?? "")
+    ? (env.CLAUDE_CODE_MESSAGING_SOCKET ?? "")
+    : "";
+}
+
+function claudeAlive() {
+  // shortcut: a crashed Claude Code whose pid is reused keeps its watcher until a post fails; compare the process's
+  // start time if that shows up.
+  try {
+    process.kill(Number(process.env.CLAUDE_PID), 0);
+  } catch (error) {
+    return error.code !== "ESRCH";
+  }
+  return true;
+}
+
+function postToInbox(text) {
+  // Claude Code's line protocol: an auth line with its hooks' token, which makes this the session's own message, so
+  // it's delivered unless crossSessionInbound says otherwise; then the message as one user line. Nothing comes back.
+  const lines = [
+    { type: "auth", token: process.env.CLAUDE_CODE_MESSAGING_TOKEN ?? "" },
+    { type: "user", message: { role: "user", content: text } },
+  ]
+    .map((line) => `${dumps(line)}\n`)
+    .join("");
+  return new Promise((done) => {
+    const inbox = createConnection(inboxSocket());
+    inbox.setTimeout(10_000, () => inbox.destroy(new Error("timed out")));
+    inbox.on("error", () => done(false));
+    inbox.on("connect", () => inbox.end(lines, () => done(true)));
+  });
+}
+
+async function hookWait(sid, watching = false) {
+  // The Stop hook, async: long-polls while the session is idle and wakes it with what arrives; it gives up quietly on
+  // a newer call from the session (409) or an unknown session. Where Claude Code has a cross-session inbox, the hook
+  // starts a watcher outside itself and returns, so no hook time limit ends the wait: the watcher runs while Claude
+  // Code does and posts what arrives into the inbox, which shows its user the first line and starts a turn
+  // (ADR-0019). Elsewhere asyncRewake takes the framed messages on stderr with exit 2, for up to WAIT_TOTAL_S, and
+  // Codex is woken by `codex queue` (ADR-0014).
+  if (!watching && inboxSocket()) {
+    spawn(process.execPath, [...process.execArgv, THIS, "watch", sid], {
+      stdio: "ignore",
+      detached: true,
+    })
+      .on("error", () => {})
+      .unref();
+    return 0;
+  }
   const key = requireKey();
   const end = now() + WAIT_TOTAL_S;
-  while (now() < end) {
+  while (watching ? claudeAlive() : now() < end) {
     let state = sessionState(sid);
     let status;
     let body;
@@ -2325,14 +2391,19 @@ async function hookWait(sid) {
       continue;
     }
     if (status === 204 || !truthy(body)) continue;
-    const [text, last] = deliveriesText(body.deliveries ?? [], key);
+    const deliveries = body.deliveries ?? [];
+    const [text, last] = deliveriesText(deliveries, key);
     const notices = noticeLines(body.notices ?? {}, true).join("\n");
+    const message = [arrivals(deliveries, last).join("\n"), text, notices]
+      .filter(Boolean)
+      .join("\n\n");
+    // Claude Code has gone; the cursor stays, so a resumed session is handed them again.
+    if (watching && message && !(await postToInbox(message))) return 0;
     state = sessionState(sid);
     if (last !== null && last !== undefined) state.cursor = last;
     state.checkedAt = now();
     saveSessionState(sid, state);
-    const message = [text, notices].filter(Boolean).join("\n\n");
-    if (message) {
+    if (message && !watching) {
       if (harness() === "codex")
         return wakeCodex(sid, text, body.notices ?? {});
       process.stderr.write(message);
@@ -3459,7 +3530,7 @@ const HANDLERS = {
 };
 
 // What the client said it can do, and requests that came in while a tool waited for its user's answer (ADR-0014).
-const CLIENT = { elicitation: false, asked: 0 };
+const CLIENT = { elicitation: false, asked: 0, protocol: "" };
 const PENDING = [];
 
 // stdin as lines, shared by the server's loop and a tool waiting for its user's answer.
@@ -3572,20 +3643,118 @@ async function filesYes(picked, to) {
   }
 }
 
+// ADR-0020: a client installed over this one takes this server over at the next request, so a running session needs no
+// restart. execve keeps the process and its pipes to Claude Code; the new code finds what it carries on with in RESUME.
+const RESUME = "PASSFORTH_MCP_RESUME";
+const LIVE = { file: null, ready: null }; // the installed file's stamp as this server runs it, and one that answered
+const fileStamp = () => {
+  try {
+    const { ino, size, mtimeMs } = statSync(THIS);
+    return `${ino}:${size}:${mtimeMs}`;
+  } catch {
+    return null;
+  }
+};
+const rerun = () => [...process.execArgv, ...process.argv.slice(1)];
+
+function answers() {
+  // A failed execve ends this process, so the new file first runs exactly as it would, carrying an initialize: one that
+  // doesn't answer it (broken, half-copied, or older than ADR-0020) is never swapped in.
+  const initialize = {
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: {},
+  };
+  const ran = spawnSync(process.execPath, rerun(), {
+    input: "",
+    encoding: "utf8",
+    timeout: 10_000,
+    env: { ...process.env, [RESUME]: dumps({ pending: [initialize] }) },
+  });
+  return ran.status === 0 && String(ran.stdout).includes('"serverInfo"');
+}
+
+async function swapIfUpdated(request) {
+  // Not on Windows or Bun, which have no execve, nor Node before 22.15: those keep their code until a restart.
+  if (WINDOWS || process.versions.bun || typeof process.execve !== "function")
+    return;
+  const stamp = fileStamp();
+  if (stamp === null || stamp === LIVE.file) return;
+  if (stamp !== LIVE.ready) {
+    if (!answers()) {
+      LIVE.file = stamp;
+      return;
+    }
+    LIVE.ready = stamp;
+  }
+  while (process.stdout.writableLength && !process.stdout.destroyed)
+    await sleep(10);
+  // Half a message read, its decoder may hold part of a character that execve would drop: the next request tries again.
+  if (input.rest || input.ended || process.stdin.readableLength) return;
+  const unread = input.lines.map((line) => `${line}\n`).join("");
+  const state = dumps({
+    client: CLIENT,
+    pending: [request, ...PENDING],
+    input: Buffer.from(unread).toString("base64"),
+  });
+  if (state.length > 65_536) return; // past the exec's limit on one variable, which would end this process
+  process.execve(process.execPath, [process.execPath, ...rerun()], {
+    ...process.env,
+    [RESUME]: state,
+  });
+}
+
+function resume() {
+  const carried = process.env[RESUME];
+  if (carried === undefined) return;
+  delete process.env[RESUME];
+  let state;
+  try {
+    state = orDict(JSON.parse(carried));
+  } catch {
+    return;
+  }
+  const client = orDict(state.client);
+  for (const key of Object.keys(CLIENT))
+    if (Object.hasOwn(client, key)) CLIENT[key] = client[key];
+  if (Array.isArray(state.pending))
+    PENDING.push(...state.pending.filter(isDict));
+  const text = Buffer.from(String(state.input ?? ""), "base64")
+    .toString("utf8")
+    .split("\n");
+  input.rest = text.pop();
+  input.lines.push(...text);
+  // Claude Code lists them again, as the new code has them.
+  if (CLIENT.protocol)
+    for (const kind of ["tools", "prompts"])
+      replyJson({
+        jsonrpc: "2.0",
+        method: `notifications/${kind}/list_changed`,
+      });
+}
+
 async function mcp() {
+  LIVE.file = fileStamp();
+  resume();
   for (;;) {
     const request = PENDING.length ? PENDING.shift() : await readMessage();
     if (request === null) return 0;
     const method = get(request, "method", null);
     const rid = get(request, "id", null);
     if (rid === null || method === null) continue; // a notification, or an answer nobody waits for
+    await swapIfUpdated(request); // returns only when this server keeps going
     let result;
     if (method === "initialize") {
       const params = orDict(request.params);
       CLIENT.elicitation = isDict(orDict(params.capabilities).elicitation);
+      CLIENT.protocol = orElse(params.protocolVersion, "2025-06-18");
       result = {
-        protocolVersion: orElse(params.protocolVersion, "2025-06-18"),
-        capabilities: { tools: {}, prompts: {} },
+        protocolVersion: CLIENT.protocol,
+        capabilities: {
+          tools: { listChanged: true },
+          prompts: { listChanged: true },
+        },
         serverInfo: { name: "passforth", version: VERSION },
       };
     } else if (method === "tools/list") result = { tools: TOOLS };
@@ -5174,6 +5343,9 @@ export async function main(argv) {
   }
   if (argv[0] === "mcp") return mcp();
   if (argv[0] === "hook" && argv.length > 1) return hook(argv[1]);
+  // The watcher the Stop hook starts (ADR-0019).
+  if (argv[0] === "watch" && argv.length > 1 && inboxSocket())
+    return hookWait(argv[1], true);
   const command = COMMANDS[argv[0]];
   if (!command) {
     eprint(`passforth: unknown command ${argv[0]}`);
