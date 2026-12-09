@@ -42,7 +42,7 @@ import uuid
 import zipfile
 import zlib
 
-VERSION = "1.19.0"
+VERSION = "1.19.1"
 HOME = os.environ.get("PASSFORTH_HOME") or os.path.join(os.path.expanduser("~"), ".passforth")
 PBKDF2_ITERATIONS = 600_000
 MAX_TEXT_BYTES = 16_384
@@ -573,11 +573,20 @@ def _parent(pid: int) -> int:
         return 0
 
 
-def remember_session(sid: str, short_id: str) -> None:
-    pid, seen = os.getppid(), 0
-    while pid > 1 and seen < 4:
+def parents() -> list:
+    # The hook's parents, nearest first, the Claude Code or Codex that runs it among them.
+    found, pid = [], os.getppid()
+    while pid > 1 and len(found) < 4:
+        found.append(pid)
+        pid = _parent(pid)
+    return found
+
+
+def remember_session(sid: str, short_id: str) -> list:
+    pids = parents()
+    for pid in pids:
         write_json(os.path.join("state", f"pid-{pid}.json"), {"sid": sid, "shortId": short_id})
-        pid, seen = _parent(pid), seen + 1
+    return pids
 
 
 def current_session() -> dict:
@@ -593,6 +602,20 @@ def session_state(sid: str) -> dict:
 
 def save_session_state(sid: str, state: dict) -> None:
     write_json(os.path.join("state", f"session-{sid}.json"), state)
+
+
+def server_acks(sid: str, state: dict, in_hook: bool = True) -> bool:
+    # ADR-0022: tasks come as notices only to a session whose MCP server has the ack tool. A server from 1.19.1 on
+    # notes itself under its parent's pid as it starts; an older one, still running after an update, takes them whole.
+    # shortcut: Codex runs all of a developer's sessions under one parent (ADR-0014), so there a new server turns
+    # notices on for sessions whose servers are older too; key the note by session if Codex ever names one to a server.
+    if in_hook and not isinstance(state.get("pids"), list):
+        # A session that joined before 1.19.1. The idle watcher can't look: its parents are gone.
+        state["pids"] = parents()
+        save_session_state(sid, state)
+    pids = state.get("pids")
+    return isinstance(pids, list) and any(
+        os.path.isfile(path(os.path.join("state", f"server-{pid}.json"))) for pid in pids)
 
 
 def call_digest(tool: str, args) -> str:
@@ -1299,10 +1322,11 @@ def join(payload: dict, sid: str) -> dict:
          **({"branch": branch} if branch else {})},
         timeout=5,
     )
-    remember_session(sid, joined["shortId"])
+    pids = remember_session(sid, joined["shortId"])
     state = session_state(sid)
     # Where the session started: files are sent from inside it and saved under it (ADR-0011).
-    state.update({"shortId": joined["shortId"], "handle": joined["handle"], "cwd": payload.get("cwd") or os.getcwd()})
+    state.update({"shortId": joined["shortId"], "handle": joined["handle"], "cwd": payload.get("cwd") or os.getcwd(),
+                  "pids": pids})
     save_session_state(sid, state)
     return joined
 
@@ -1324,7 +1348,9 @@ def check(payload: dict, sid: str, force: bool) -> tuple:
     if not force and not state.get("pending") and now - float(state.get("checkedAt", 0)) < CHECK_EVERY_S:
         return take_inbox(sid), ""
     key = require_key()
-    query = {"sid": sid, "cursor": int(state.get("cursor", 0)), "ack": "1"}
+    query = {"sid": sid, "cursor": int(state.get("cursor", 0))}
+    if server_acks(sid, state):
+        query["ack"] = "1"
     try:
         _, inbox = relay("GET", "inbox", query=query, timeout=5)
     except RelayError as error:
@@ -1414,9 +1440,11 @@ def hook_wait(sid: str, watching: bool = False) -> int:
     end = time.time() + WAIT_TOTAL_S
     while (claude_alive() if watching else time.time() < end):
         state = session_state(sid)
+        query = {"sid": sid, "cursor": int(state.get("cursor", 0))}
+        if server_acks(sid, state, not watching):
+            query["ack"] = "1"
         try:
-            status, body = relay("GET", "wait", query={"sid": sid, "cursor": int(state.get("cursor", 0)), "ack": "1"},
-                                 timeout=35)
+            status, body = relay("GET", "wait", query=query, timeout=35)
         except RelayError as error:
             if error.status in (401, 403, 404, 409):
                 return 0
@@ -2517,9 +2545,13 @@ def answers() -> bool:
     return ran.returncode == 0 and '"serverInfo"' in ran.stdout
 
 
-def swap_if_updated(request: dict) -> None:
+def swaps_in_place() -> bool:
     # POSIX only: on Windows os.execv starts another process, and Claude Code would see this one end.
-    if os.name != "posix":
+    return os.name == "posix"
+
+
+def swap_if_updated(request: dict) -> None:
+    if not swaps_in_place():
         return
     stamp = file_stamp()
     if stamp is None or stamp == LIVE["file"]:
@@ -2562,6 +2594,10 @@ def resume() -> None:
 
 def mcp() -> int:
     LIVE["file"] = file_stamp()
+    try:  # the note server_acks looks for, under the Claude Code or Codex that started this server (ADR-0022)
+        write_json(os.path.join("state", f"server-{os.getppid()}.json"), {"version": VERSION})
+    except OSError:
+        pass  # without it the session's tasks come whole, as to an older server
     resume()
     while True:
         request = PENDING.pop(0) if PENDING else read_message()
@@ -2827,6 +2863,10 @@ def ours(group: dict) -> bool:
 # Claude Code accounts whose MCP server connect couldn't add itself (no claude on PATH, or its add failed): connect
 # prints mcp_hint for each.
 MCP_BY_HAND: list = []
+# Claude Code accounts that weren't running these hooks' commands before this connect: their sessions restart to join.
+ADDED_NOW: list = []
+# Claude Code accounts whose plugin folders the environment names: the person adds the look's folder there.
+LOOK_BY_HAND: list = []
 
 
 def mcp_hint(directory: str) -> str:
@@ -2854,6 +2894,7 @@ def configure(directory: str, add: bool) -> bool:
         raise SystemExit(f"passforth: {settings_path} isn't a JSON object; nothing was changed")
     add = add and not plugin_enabled(settings)
     hooks = settings.get("hooks") or {}
+    before = json.loads(json.dumps(hooks))
     for event in list(hooks):
         hooks[event] = [group for group in hooks[event] if not ours(group)]
         if not hooks[event]:
@@ -2861,26 +2902,51 @@ def configure(directory: str, add: bool) -> bool:
     env = settings.get("env") or {}
     for name in ("PASSFORTH_SECRET", "PASSFORTH_URL", "PASSFORTH_ACCOUNT"):
         env.pop(name, None)
-    # The mod's folder among any others the person named (ADR-0021).
-    plugin_dirs = [one for one in str(env.get("CLAUDE_CODE_PLUGIN_DIRS") or "").split(os.pathsep)
-                   if one and os.path.normcase(os.path.expanduser(one)) != os.path.normcase(look_folder())]
+    # The mod's folder among any others the person named (ADR-0021). Claude Code takes the list from this env block in
+    # place of the environment's, so one written here where only the environment names folders would drop those: that
+    # list stays the person's, and connect says what to add to it.
+    own = str(env.get("CLAUDE_CODE_PLUGIN_DIRS") or "")
+
+    def is_look(one: str) -> bool:
+        return os.path.normcase(os.path.expanduser(one.strip())) == os.path.normcase(look_folder())
+
+    plugin_dirs = [one for one in own.split(os.pathsep) if one and not is_look(one)]
     if add:
         def entry(event: str, **extra):
             item = {"type": "command", "command": hook_command(event)}
             item.update(extra)
             return item
 
-        hooks.setdefault("SessionStart", []).append({"hooks": [entry("SessionStart", timeout=10)]})
-        hooks.setdefault("UserPromptSubmit", []).append({"hooks": [entry("UserPromptSubmit", timeout=10)]})
-        hooks.setdefault("PostToolUse", []).append({"matcher": "*", "hooks": [entry("PostToolUse", timeout=10)]})
-        hooks.setdefault("PreToolUse", []).append({"matcher": "mcp__passforth__(open|send|reply)", "hooks": [entry("PreToolUse", timeout=20)]})
-        hooks.setdefault("Stop", []).append(
-            {"hooks": [entry("Stop", timeout=WAIT_TOTAL_S + 60, **{"async": True, "asyncRewake": True})]}
-        )
-        hooks.setdefault("SessionEnd", []).append({"hooks": [entry("SessionEnd", timeout=5)]})
+        entries = [
+            ("SessionStart", {"hooks": [entry("SessionStart", timeout=10)]}),
+            ("UserPromptSubmit", {"hooks": [entry("UserPromptSubmit", timeout=10)]}),
+            ("PostToolUse", {"matcher": "*", "hooks": [entry("PostToolUse", timeout=10)]}),
+            ("PreToolUse", {"matcher": "mcp__passforth__(open|send|reply)", "hooks": [entry("PreToolUse", timeout=20)]}),
+            ("Stop", {"hooks": [entry("Stop", timeout=WAIT_TOTAL_S + 60, **{"async": True, "asyncRewake": True})]}),
+            ("SessionEnd", {"hooks": [entry("SessionEnd", timeout=5)]}),
+        ]
+
+        # Sessions already running these commands take a new client at their next call (ADR-0020); others restart.
+        def commands(group) -> list:
+            listed = group.get("hooks") if isinstance(group, dict) else None
+            return [[hook.get("command"), hook.get("args")] for hook in (listed if isinstance(listed, list) else [])
+                    if isinstance(hook, dict)]
+
+        def ran(event: str) -> list:
+            listed = before.get(event)
+            return listed if isinstance(listed, list) else []
+
+        if not all(any(commands(one) == commands(group) for one in ran(event)) for event, group in entries):
+            ADDED_NOW.append(directory)
+        for event, group in entries:
+            hooks.setdefault(event, []).append(group)
         env["PASSFORTH_ACCOUNT"] = account_label(directory)
+        named = [one for one in os.environ.get("CLAUDE_CODE_PLUGIN_DIRS", "").split(os.pathsep) if one.strip()]
         if look_installed():
-            plugin_dirs.append(look_folder())
+            if own or not named:
+                plugin_dirs.append(look_folder())
+            elif not any(is_look(one) for one in named):
+                LOOK_BY_HAND.append(directory)
     if plugin_dirs:
         env["CLAUDE_CODE_PLUGIN_DIRS"] = os.pathsep.join(plugin_dirs)
     else:
@@ -3274,6 +3340,7 @@ def command_connect(argv: list) -> int:
         _, me = relay("GET", "me", token=token, url=url)
         write_json("config.json", {"url": url, "userId": me["userId"], "handle": me["handle"], "accounts": []})
         say(f"Linked as {paint('@' + me['handle'], '1')} ({me['machineLabel']})", "ok")
+    had_look = look_installed()
     if not install_look(url):
         say("Couldn't fetch Passforth's look for Claude Code; connect again later to add it.", "note")
     stored = stored_key(token, url)
@@ -3293,6 +3360,8 @@ def command_connect(argv: list) -> int:
     for home in homes:
         say(f"{tool_line('Codex', home)} ({codex_label(home)})", "ok")
     cfg = config()
+    known = cfg.get("codexHomes") if isinstance(cfg.get("codexHomes"), list) else []
+    new_codex = [home for home in homes if home not in known]
     cfg["accounts"] = accounts
     cfg["codexHomes"] = homes
     write_json("config.json", cfg)
@@ -3302,8 +3371,18 @@ def command_connect(argv: list) -> int:
         finish("Connected, but the key is still locked: run the unlock command above in a terminal on this machine, "
                "then restart Claude Code or Codex.", "note")
         return NOT_FINISHED
-    finish("Connected. " + ("Restart Claude Code or Codex to join." if terminal
-                            else "Ask the user to restart Claude Code or Codex to join."))
+    restart = "Restart Claude Code or Codex" if terminal else "Ask the user to restart Claude Code or Codex"
+    if ADDED_NOW or new_codex:
+        finish(f"Connected. {restart} to join.")
+    elif swaps_in_place():
+        finish(f"Updated to {VERSION}: running sessions switch to it at their next Passforth call, with no restart.")
+    else:
+        finish(f"Updated to {VERSION}. {restart} to use it: on this machine a running session keeps the code it started with.")
+    if LOOK_BY_HAND:
+        say(f"For Passforth's look in Claude Code, add {look_folder()} to CLAUDE_CODE_PLUGIN_DIRS where you set it: "
+            "Claude Code would use a list Passforth wrote in its settings in place of yours.", "note")
+    elif not had_look and look_installed() and not ADDED_NOW:
+        say("Passforth's look shows in Claude Code sessions started from now on.", "note")
     say(paint(f"Remove it: python3 {HERE} disconnect", "2"))
     return 0
 

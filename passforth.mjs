@@ -65,7 +65,7 @@ import { isatty } from "node:tty";
 import { fileURLToPath } from "node:url";
 import { deflateRawSync, gunzipSync, gzipSync } from "node:zlib";
 
-export const VERSION = "1.19.0";
+export const VERSION = "1.19.1";
 // Windows' own behaviour (ADR-0017): exec-form hooks, no POSIX tools, double-quoted commands. PASSFORTH_PLATFORM is
 // there only so tests can drive those paths on macOS and Linux.
 export const WINDOWS =
@@ -1288,17 +1288,21 @@ function parentOf(pid) {
   return ran.error || !/^\d*$/.test(text) ? 0 : Number(text || 0);
 }
 
+function parents() {
+  // The hook's parents, nearest first, the Claude Code or Codex that runs it among them. On Windows connect's hooks
+  // run with no shell, so a hook's parent is Claude Code itself, and there's no ps to ask.
+  if (WINDOWS) return [process.ppid];
+  const found = [];
+  for (let pid = process.ppid; pid > 1 && found.length < 4; pid = parentOf(pid))
+    found.push(pid);
+  return found;
+}
+
 function rememberSession(sid, shortId) {
-  // On Windows connect's hooks run with no shell, so a hook's parent is Claude Code itself, and there's no ps to ask.
-  if (WINDOWS) {
-    writeJson(pjoin("state", `pid-${process.ppid}.json`), { sid, shortId });
-    return;
-  }
-  let pid = process.ppid;
-  for (let seen = 0; pid > 1 && seen < 4; seen++) {
+  const pids = parents();
+  for (const pid of pids)
     writeJson(pjoin("state", `pid-${pid}.json`), { sid, shortId });
-    pid = parentOf(pid);
-  }
+  return pids;
 }
 
 function currentSession() {
@@ -1313,6 +1317,22 @@ const sessionState = (sid) =>
   orDict(readJson(pjoin("state", `session-${sid}.json`), {}));
 const saveSessionState = (sid, state) =>
   writeJson(pjoin("state", `session-${sid}.json`), state);
+
+function serverAcks(sid, state, inHook = true) {
+  // ADR-0022: tasks come as notices only to a session whose MCP server has the ack tool. A server from 1.19.1 on
+  // notes itself under its parent's pid as it starts; an older one, still running after an update, takes them whole.
+  // shortcut: Codex runs all of a developer's sessions under one parent (ADR-0014), so there a new server turns
+  // notices on for sessions whose servers are older too; key the note by session if Codex ever names one to a server.
+  if (inHook && !Array.isArray(state.pids)) {
+    // A session that joined before 1.19.1. The idle watcher can't look: its parents are gone.
+    state.pids = parents();
+    saveSessionState(sid, state);
+  }
+  return (
+    Array.isArray(state.pids) &&
+    state.pids.some((pid) => isFile(path(pjoin("state", `server-${pid}.json`))))
+  );
+}
 
 export function callDigest(tool, args) {
   // One call, as its hook saw it and as the server gets it, less what Claude Code's prompt adds (preview, pass).
@@ -2504,13 +2524,14 @@ async function joinSession(payload, sid) {
     },
     timeout: 5,
   });
-  rememberSession(sid, joined.shortId);
+  const pids = rememberSession(sid, joined.shortId);
   const state = sessionState(sid);
   // Where the session started: files are sent from inside it and saved under it (ADR-0011).
   Object.assign(state, {
     shortId: joined.shortId,
     handle: joined.handle,
     cwd: payload.cwd || process.cwd(),
+    pids,
   });
   saveSessionState(sid, state);
   return joined;
@@ -2541,7 +2562,8 @@ async function check(payload, sid, force) {
   )
     return [takeInbox(sid), ""];
   const key = requireKey();
-  const query = { sid, cursor: pyInt(state.cursor ?? 0), ack: "1" };
+  const query = { sid, cursor: pyInt(state.cursor ?? 0) };
+  if (serverAcks(sid, state)) query.ack = "1";
   let inbox;
   try {
     [, inbox] = await relay("GET", "inbox", { query, timeout: 5 });
@@ -2654,13 +2676,12 @@ async function hookWait(sid, watching = false) {
   const end = now() + WAIT_TOTAL_S;
   while (watching ? claudeAlive() : now() < end) {
     let state = sessionState(sid);
+    const query = { sid, cursor: pyInt(state.cursor ?? 0) };
+    if (serverAcks(sid, state, !watching)) query.ack = "1";
     let status;
     let body;
     try {
-      [status, body] = await relay("GET", "wait", {
-        query: { sid, cursor: pyInt(state.cursor ?? 0), ack: "1" },
-        timeout: 35,
-      });
+      [status, body] = await relay("GET", "wait", { query, timeout: 35 });
     } catch (error) {
       if (!(error instanceof RelayError)) throw error;
       if ([401, 403, 404, 409].includes(error.status)) return 0;
@@ -4170,10 +4191,12 @@ function answers() {
   return ran.status === 0 && String(ran.stdout).includes('"serverInfo"');
 }
 
+// Not on Windows or Bun, which have no execve, nor Node before 22.15: those keep their code until a restart.
+const swapsInPlace = () =>
+  !WINDOWS && !process.versions.bun && typeof process.execve === "function";
+
 async function swapIfUpdated(request) {
-  // Not on Windows or Bun, which have no execve, nor Node before 22.15: those keep their code until a restart.
-  if (WINDOWS || process.versions.bun || typeof process.execve !== "function")
-    return;
+  if (!swapsInPlace()) return;
   const stamp = fileStamp();
   if (stamp === null || stamp === LIVE.file) return;
   if (stamp !== LIVE.ready) {
@@ -4233,6 +4256,14 @@ function resume() {
 
 async function mcp() {
   LIVE.file = fileStamp();
+  try {
+    // The note serverAcks looks for, under the Claude Code or Codex that started this server (ADR-0022).
+    writeJson(pjoin("state", `server-${process.ppid}.json`), {
+      version: VERSION,
+    });
+  } catch {
+    // Without it the session's tasks come whole, as to an older server.
+  }
   resume();
   for (;;) {
     const request = PENDING.length ? PENDING.shift() : await readMessage();
@@ -4703,6 +4734,10 @@ const hookCommand = (event) =>
 // Claude Code accounts whose MCP server connect couldn't add itself (no claude on PATH, or its add failed): connect
 // prints mcpHint for each.
 const MCP_BY_HAND = [];
+// Claude Code accounts that weren't running these hooks' commands before this connect: their sessions restart to join.
+export const ADDED_NOW = [];
+// Claude Code accounts whose plugin folders the environment names: the person adds the look's folder there.
+export const LOOK_BY_HAND = [];
 
 export function mcpHint(directory) {
   const label = accountLabel(directory);
@@ -4809,21 +4844,49 @@ export function configure(directory, addHooks) {
       `passforth: ${settingsPath} isn't a JSON object; nothing was changed`,
     );
   const add = addHooks && !pluginEnabled(settings);
+  const before = structuredClone(orDict(settings.hooks));
   const hooks = withoutOurs(orDict(settings.hooks));
   const env = orDict(settings.env);
   for (const name of ["PASSFORTH_SECRET", "PASSFORTH_URL", "PASSFORTH_ACCOUNT"])
     delete env[name];
-  // The mod's folder among any others the person named (ADR-0021).
-  const pluginDirs = str(orElse(env.CLAUDE_CODE_PLUGIN_DIRS, ""))
-    .split(delimiter)
-    .filter((one) => one && !samePath(expanduser(one), lookFolder()));
+  // The mod's folder among any others the person named (ADR-0021). Claude Code takes the list from this env block in
+  // place of the environment's, so one written here where only the environment names folders would drop those: that
+  // list stays the person's, and connect says what to add to it.
+  const own = str(orElse(env.CLAUDE_CODE_PLUGIN_DIRS, ""));
+  const isLook = (one) => samePath(expanduser(one.trim()), lookFolder());
+  const pluginDirs = own.split(delimiter).filter((one) => one && !isLook(one));
   if (add) {
-    for (const [event, group] of hookEntries()) {
+    const entries = hookEntries();
+    // Sessions already running these commands take a new client at their next call (ADR-0020); others restart.
+    const commands = (group) => {
+      const list = orDict(group).hooks;
+      return dumps(
+        (Array.isArray(list) ? list : []).map((hook) => [
+          orDict(hook).command,
+          orDict(hook).args,
+        ]),
+      );
+    };
+    if (
+      !entries.every(([event, group]) =>
+        (Array.isArray(before[event]) ? before[event] : []).some(
+          (one) => commands(one) === commands(group),
+        ),
+      )
+    )
+      ADDED_NOW.push(directory);
+    for (const [event, group] of entries) {
       hooks[event] ??= [];
       hooks[event].push(group);
     }
     env.PASSFORTH_ACCOUNT = accountLabel(directory);
-    if (lookInstalled()) pluginDirs.push(lookFolder());
+    const named = str(orElse(process.env.CLAUDE_CODE_PLUGIN_DIRS, ""))
+      .split(delimiter)
+      .filter((one) => one.trim());
+    if (lookInstalled()) {
+      if (own || !named.length) pluginDirs.push(lookFolder());
+      else if (!named.some(isLook)) LOOK_BY_HAND.push(directory);
+    }
   }
   if (pluginDirs.length)
     env.CLAUDE_CODE_PLUGIN_DIRS = pluginDirs.join(delimiter);
@@ -5540,6 +5603,7 @@ async function commandConnect(argv) {
     say(`Linked as ${paint(`@${me.handle}`, "1")} (${me.machineLabel})`, "ok");
   }
   install();
+  const hadLook = lookInstalled();
   if (!(await installLook(url)))
     say(
       "Couldn't fetch Passforth's look for Claude Code; connect again later to add it.",
@@ -5569,6 +5633,10 @@ async function commandConnect(argv) {
   for (const home of homes)
     say(`${toolLine("Codex", home)} (${codexLabel(home)})`, "ok");
   const cfg = config();
+  const newCodex = homes.filter(
+    (home) =>
+      !(Array.isArray(cfg.codexHomes) ? cfg.codexHomes : []).includes(home),
+  );
   cfg.accounts = accounts;
   cfg.codexHomes = homes;
   writeJson("config.json", cfg);
@@ -5585,9 +5653,30 @@ async function commandConnect(argv) {
     );
     return NOT_FINISHED;
   }
-  finish(
-    `Connected. ${terminal ? "Restart Claude Code or Codex to join." : "Ask the user to restart Claude Code or Codex to join."}`,
-  );
+  const restart = terminal
+    ? "Restart Claude Code or Codex"
+    : "Ask the user to restart Claude Code or Codex";
+  if (ADDED_NOW.length || newCodex.length)
+    finish(`Connected. ${restart} to join.`);
+  else if (swapsInPlace())
+    finish(
+      `Updated to ${VERSION}: running sessions switch to it at their next Passforth call, with no restart.`,
+    );
+  else
+    finish(
+      `Updated to ${VERSION}. ${restart} to use it: on this machine a running session keeps the code it started with.`,
+    );
+  if (LOOK_BY_HAND.length)
+    say(
+      `For Passforth's look in Claude Code, add ${lookFolder()} to CLAUDE_CODE_PLUGIN_DIRS where you set it: ` +
+        "Claude Code would use a list Passforth wrote in its settings in place of yours.",
+      "note",
+    );
+  else if (!hadLook && lookInstalled() && !ADDED_NOW.length)
+    say(
+      "Passforth's look shows in Claude Code sessions started from now on.",
+      "note",
+    );
   say(paint(`Remove it: ${hereCommand("disconnect")}`, "2"));
   return 0;
 }
