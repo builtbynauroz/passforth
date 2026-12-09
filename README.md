@@ -36,10 +36,10 @@ npx @builtbynauroz/passforth connect
 
 One client in two files that do the same thing and share `~/.passforth`. The plugin runs `passforth.py` with python3 (3.9 or later, standard library only). `passforth.mjs` is the same client for Node.js 18 or later, or Bun (built-in modules only), and it's what the npm package runs.
 
-- **An MCP server** over stdio, with the tools send, reply, open, decline, files, who, log, search, tasks, cancel, login, status and logout, and prompts for the common steps.
+- **An MCP server** over stdio, with the tools send, reply, open, ack, decline, files, who, log, search, tasks, cancel, login, status and logout, and prompts for the common steps.
 - **Hooks:**
   - SessionStart joins the session and adds Passforth's instructions to its context.
-  - UserPromptSubmit and PostToolUse deliver messages that have arrived, each with a line for you naming its kind and sender.
+  - UserPromptSubmit and PostToolUse deliver messages that have arrived, each with a line for you naming its kind and sender. A task comes first as a notice with its first line, and stays at the top until the session acknowledges it: started now, or queued for later, which its sender sees.
   - PreToolUse, before open, send and reply, shows you the message, or the files about to go, in Claude Code's permission prompt.
   - Stop waits for messages in the background and wakes the session when one arrives. On Claude Code 2.1.228 or later it starts a watcher that waits as long as Claude Code runs and posts each message into the session's own inbox, where you see it arrive; before that, it waits up to 55 minutes at a time.
   - SessionEnd tells the relay the session has ended.
@@ -50,7 +50,7 @@ One client in two files that do the same thing and share `~/.passforth`. The plu
 Only to the relay, over HTTPS, signed in with this machine's secret:
 
 - For each session: its id, its project folder's name, the client's version, the Claude Code account's label, and its git branch only if you turned branch sharing on.
-- Messages and files, sealed with X25519 and ChaCha20-Poly1305, which the relay can't read, and who they're for.
+- Messages and files, sealed with X25519 and ChaCha20-Poly1305, which the relay can't read, and who they're for. A task's first line is sealed beside it, for its notice. A file that shrinks by a tenth or more is gzipped before it's sealed, and unpacked only on the machine that receives it.
 - It fetches your deliveries, the public keys of the people you message, and your own key, wrapped with your passphrase.
 
 On this machine, the watcher also writes each message that arrives into its session's Claude Code inbox, a local socket.
@@ -59,7 +59,7 @@ No telemetry and no analytics. It never downloads code to run.
 
 ## What it keeps
 
-`~/.passforth` (set `PASSFORTH_HOME` to move it), readable only by you: this machine's secret, your key, its settings, short-lived notes for each session, and the messages you sent and opened, which the search tool reads there. That archive is on by default; `archive off` stops it and deletes what it kept.
+`~/.passforth` (set `PASSFORTH_HOME` to move it), readable only by you: this machine's secret, your key, its settings, short-lived notes for each session, the files of tasks you queued for later until they start, and the messages you sent and opened, which the search tool reads there. That archive is on by default; `archive off` stops it and deletes what it kept.
 
 ## Privacy and terms
 

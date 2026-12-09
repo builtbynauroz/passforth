@@ -63,9 +63,9 @@ import {
 import { createInterface } from "node:readline";
 import { isatty } from "node:tty";
 import { fileURLToPath } from "node:url";
-import { deflateRawSync } from "node:zlib";
+import { deflateRawSync, gunzipSync, gzipSync } from "node:zlib";
 
-export const VERSION = "1.17.0";
+export const VERSION = "1.19.0";
 // Windows' own behaviour (ADR-0017): exec-form hooks, no POSIX tools, double-quoted commands. PASSFORTH_PLATFORM is
 // there only so tests can drive those paths on macOS and Linux.
 export const WINDOWS =
@@ -87,6 +87,15 @@ const MAX_FOLDER_FILES = 5000;
 const MAX_FOLDER_BYTES = 50 * 1024 * 1024;
 const FILE_ALG = "chacha20poly1305-64k";
 const FILE_AAD = Buffer.from("passforth/v1/file");
+// ADR-0023: a file goes gzipped when that saves a tenth or more, and may be 50 MB before it's compressed; the limits
+// above count what's sent.
+const PACK_KEEP = 0.9;
+const MAX_UNPACKED_BYTES = 50 * 1024 * 1024;
+// ADR-0022: a task's first line, sealed beside its body for its notice and the queue.
+const SUBJECT_CHARS = 120;
+const SUBJECT_AAD = Buffer.from("|subject");
+// ADR-0022: the pages of the queue a search reads: its cap of 100, 25 a page.
+const QUEUE_PAGES = 4;
 // How often a busy session asks the relay for news between prompts; the idle wait covers the rest (A29).
 const CHECK_EVERY_S = 20;
 // What one hook answer may carry into the model's context; Claude Code moves anything over 10,000 characters to a file.
@@ -721,7 +730,13 @@ const messageKey = (dh1, dh2, ephemeral, receiver, sender) =>
     Buffer.from("passforth/v1/message"),
   );
 
-export function seal(senderPrivate, receiverPublic, plaintext, aad) {
+export function seal(
+  senderPrivate,
+  receiverPublic,
+  plaintext,
+  aad,
+  subject = "",
+) {
   // An ephemeral exchange for secrecy, plus the sender's static one, so only the holder of the sender's private key
   // (or the receiver) could have made the key: the relay can't forge a message in anyone's name.
   const sender = bytes(senderPrivate);
@@ -737,30 +752,127 @@ export function seal(senderPrivate, receiverPublic, plaintext, aad) {
     senderPublic,
   );
   const nonce = randomBytes(12);
-  return {
+  const sealed = {
     ciphertext: b64(aeadEncrypt(key, nonce, bytes(plaintext), bytes(aad))),
     nonce: b64(nonce),
     ephemeralKey: b64(ephPublic),
   };
+  if (subject) {
+    // ADR-0022: the first line under the same key, with its own nonce and its own associated data, so a notice can
+    // show it without the body and the relay can't pass one off as the other.
+    const subjectNonce = randomBytes(12);
+    sealed.subject = {
+      ciphertext: b64(
+        aeadEncrypt(
+          key,
+          subjectNonce,
+          encode(subject),
+          Buffer.concat([bytes(aad), SUBJECT_AAD]),
+        ),
+      ),
+      nonce: b64(subjectNonce),
+    };
+  }
+  return sealed;
 }
 
-export function openSealed(receiverPrivate, senderPublic, sealed, aad) {
+function openingKey(receiverPrivate, senderPublic, ephemeral) {
   const receiver = bytes(receiverPrivate);
   const sender = bytes(senderPublic);
-  const ephPublic = unb64(sealed.ephemeralKey, 32);
-  const key = messageKey(
+  const ephPublic = unb64(ephemeral, 32);
+  return messageKey(
     shared(receiver, ephPublic),
     shared(receiver, sender),
     ephPublic,
     x25519Public(receiver),
     sender,
   );
+}
+
+export function openSealed(receiverPrivate, senderPublic, sealed, aad) {
+  const key = openingKey(receiverPrivate, senderPublic, sealed.ephemeralKey);
   return aeadDecrypt(
     key,
     unb64(sealed.nonce, 12),
     unb64(sealed.ciphertext),
     bytes(aad),
   );
+}
+
+export function openSubject(receiverPrivate, senderPublic, subject, aad) {
+  const key = openingKey(receiverPrivate, senderPublic, subject.ephemeralKey);
+  return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+    aeadDecrypt(
+      key,
+      unb64(subject.nonce, 12),
+      unb64(subject.ciphertext),
+      Buffer.concat([bytes(aad), SUBJECT_AAD]),
+    ),
+  );
+}
+
+export function subjectOf(text) {
+  // ADR-0022: a task's first line with words in it, cut to SUBJECT_CHARS (code points, as Python counts).
+  const line =
+    splitlines(str(text))
+      .map(strip)
+      .find((l) => l) ?? "";
+  return [...line].slice(0, SUBJECT_CHARS).join("");
+}
+
+export function pack(item) {
+  // ADR-0023: gzip before sealing, since sealed bytes don't compress: kept only when it saves a tenth, so a zip, an
+  // image or a video goes as it is. The receiving client unpacks it; one before 1.19.0 saves the .gz as it came.
+  const data = item.data;
+  if (data.length > MAX_UNPACKED_BYTES) {
+    throw new RelayError(
+      422,
+      "file_too_large",
+      `${item.name} is over 50 MB, the most a file can be before it's compressed.`,
+    );
+  }
+  const packed = gzipSync(data, { level: 6 });
+  const out =
+    packed.length <= data.length * PACK_KEEP
+      ? {
+          ...item,
+          data: packed,
+          size: packed.length,
+          name: `${item.name}.gz`,
+          type: "application/gzip",
+          original: { name: item.name, type: item.type, size: data.length },
+          note: `gzipped from ${humanSize(data.length)}`,
+        }
+      : { ...item, size: data.length };
+  if (out.size > MAX_FILE_BYTES) {
+    throw new RelayError(
+      422,
+      "file_too_large",
+      `${out.name} is ${humanSize(out.size)} even compressed; a file goes at 10 MB at most once compressed.`,
+    );
+  }
+  return out;
+}
+
+export function unpack(data, size) {
+  // ADR-0023: never more than the size its sender declared, so a small file can't unpack into a disk-filler.
+  let result;
+  try {
+    result = gunzipSync(data, { maxOutputLength: size + 1, info: true });
+  } catch {
+    throw new ValueError(
+      "a compressed file isn't the size its sender declared",
+    );
+  }
+  if (
+    result.buffer.length !== size ||
+    result.engine.bytesWritten !== data.length
+  ) {
+    throw new ValueError(
+      "a compressed file isn't the size its sender declared",
+    );
+  }
+  return result.buffer;
 }
 
 export function messageAad(clientId, senderId, receiverId, kind, replyTo) {
@@ -1509,15 +1621,23 @@ function pickFiles(paths, root) {
       throw new RelayError(422, "duplicate_file", `${given} is listed twice.`);
     }
     let item;
+    // A folder goes zipped, deflated already (ADR-0023): it isn't gzipped again.
     if (isDir(full)) item = zipFolder(full, given);
     else if (isFile(full)) {
       const name = safeName(pbase(full));
-      item = {
+      if (statSync(full).size > MAX_UNPACKED_BYTES) {
+        throw new RelayError(
+          422,
+          "file_too_large",
+          `${given} is over 50 MB, the most a file can be before it's compressed.`,
+        );
+      }
+      item = pack({
         path: full,
         name,
-        size: statSync(full).size,
         type: guessType(name) ?? "application/octet-stream",
-      };
+        data: readUpTo(full, MAX_UNPACKED_BYTES + 1),
+      });
     } else
       throw new RelayError(
         422,
@@ -1529,7 +1649,7 @@ function pickFiles(paths, root) {
       throw new RelayError(
         422,
         "file_too_large",
-        "Files are 10 MB at most, and 25 MB in all on one message.",
+        "Files are 10 MB at most once compressed, and 25 MB in all on one message.",
       );
     }
     picked.push(item);
@@ -1740,23 +1860,20 @@ function pickPatch(root, total) {
       "no_patch",
       "There are no uncommitted changes to attach.",
     );
-  if (
-    ran.stdout.length > MAX_FILE_BYTES ||
-    total + ran.stdout.length > MAX_MESSAGE_FILE_BYTES
-  ) {
+  const item = pack({
+    path: "",
+    name: "uncommitted.patch",
+    type: "text/x-diff",
+    data: ran.stdout,
+  });
+  if (total + item.size > MAX_MESSAGE_FILE_BYTES) {
     throw new RelayError(
       422,
       "file_too_large",
-      "The patch is over 10 MB, or over 25 MB with the other files.",
+      "The patch is over 25 MB with the other files, once compressed.",
     );
   }
-  return {
-    path: "",
-    name: "uncommitted.patch",
-    size: ran.stdout.length,
-    type: "text/x-diff",
-    data: ran.stdout,
-  };
+  return item;
 }
 
 function pickAll(args, root) {
@@ -1790,17 +1907,10 @@ function readUpTo(file, limit) {
 
 async function uploadFiles(picked) {
   // Each file sealed under its own key and uploaded; the message's sealed body then carries this manifest.
+  // Each was read, and packed, when it was picked (ADR-0023): what's sealed is what was checked.
   const manifest = [];
   for (const item of picked) {
-    const data =
-      "data" in item ? item.data : readUpTo(item.path, MAX_FILE_BYTES + 1);
-    if (data.length > MAX_FILE_BYTES) {
-      throw new RelayError(
-        422,
-        "file_too_large",
-        `${item.name} grew past 10 MB while it was being sent.`,
-      );
-    }
+    const data = item.data;
     const [key, sealed] = sealFile(data);
     const [, uploaded] = await relay("PUT", "files", {
       raw: sealed,
@@ -1813,13 +1923,14 @@ async function uploadFiles(picked) {
       type: item.type,
       key: b64(key),
       alg: FILE_ALG,
+      ...(item.original ? { encoding: "gzip", original: item.original } : {}),
     });
   }
   return manifest;
 }
 
 function filesLine(files) {
-  const total = files.reduce((sum, f) => sum + f.size, 0);
+  const total = files.reduce((sum, f) => sum + savedAs(f).size, 0);
   return `${files.length} file${files.length !== 1 ? "s" : ""} (${humanSize(total)})`;
 }
 
@@ -1849,6 +1960,25 @@ function manifestOf(files, stored) {
         "the opened message's files aren't in Passforth's format",
       );
     }
+    // ADR-0023: gzipped by its sender, unpacked here to the name, type and size they declared.
+    const original = f.encoding === "gzip" ? f.original : null;
+    if (
+      f.encoding !== undefined &&
+      f.encoding !== null &&
+      !(
+        isDict(original) &&
+        ["name", "type"].every(
+          (field) => typeof original[field] === "string",
+        ) &&
+        Number.isInteger(original.size) &&
+        original.size >= 0 &&
+        original.size <= MAX_UNPACKED_BYTES
+      )
+    ) {
+      throw new ValueError(
+        "the opened message's files aren't in Passforth's format",
+      );
+    }
     return {
       id: f.id,
       name: safeName(f.name),
@@ -1856,6 +1986,13 @@ function manifestOf(files, stored) {
       size: f.size,
       key: unb64(f.key, 32),
       stored: held.has(f.id),
+      unpack: original
+        ? {
+            name: safeName(original.name),
+            type: safeType(original.type),
+            size: original.size,
+          }
+        : null,
     };
   });
 }
@@ -1901,7 +2038,8 @@ const KIND = {
 };
 const kindName = (kind) => KIND[kind] ?? "A message";
 
-function openDelivery(message, key) {
+function routing(message, key) {
+  // The sender's key and the associated data a sealed body, or its subject, opens with.
   const sender = message.sender;
   if (pyInt(message.receiverKeyVersion) !== pyInt(key.version)) {
     throw new RelayError(
@@ -1926,6 +2064,11 @@ function openDelivery(message, key) {
     message.kind,
     get(orDict(message.replyTo), "id", ""),
   );
+  return [senderPublic, aad];
+}
+
+function openDelivery(message, key) {
+  const [senderPublic, aad] = routing(message, key);
   const opened = openSealed(
     key.privateBytes,
     senderPublic,
@@ -1960,7 +2103,9 @@ function frame(message, opened, how) {
   const connection = message.connection;
   const who =
     connection === "self"
-      ? `your own ${where}`
+      ? truthy(session)
+        ? `your own ${where}`
+        : "one of your own sessions, since ended"
       : connection === "team" && truthy(message.team)
         ? `${handle} of your team ${message.team.name} (${where})`
         : `your friend ${handle} (${where})`;
@@ -1989,13 +2134,83 @@ function frame(message, opened, how) {
   lines.push(`--- message ${message.id} ---`, opened.text);
   if (opened.refs.length) lines.push("--- refs ---", ...opened.refs);
   if (files.length) {
-    lines.push(
-      "--- files ---",
-      ...files.map((f) => `${f.name} (${humanSize(f.size)}, ${f.type})`),
-    );
+    lines.push("--- files ---", ...files.map(fileEntry));
   }
   lines.push(`--- end of message ${message.id} ---`);
   return lines.join("\n");
+}
+
+// ADR-0023: a file as its receiver saves it, its sender's original once a gzipped one is unpacked.
+const savedAs = (f) => f.unpack ?? f;
+
+function fileEntry(f) {
+  const saved = savedAs(f);
+  return `${saved.name} (${humanSize(saved.size)}, ${saved.type})`;
+}
+
+function senderOf(message) {
+  // Your own sessions by their #id alone, as receipts and the mod's colours name them; anyone else's as @handle#id.
+  const session = message.senderSession;
+  if (truthy(session) && message.connection === "self")
+    return `#${session.shortId}`;
+  return `@${message.sender.handle}${truthy(session) ? `#${session.shortId}` : ""}`;
+}
+
+function subjectLine(message, key) {
+  // ADR-0022: a task's first line, opened here from its sealed subject; empty when its sender's client sealed none or
+  // it doesn't open. Shown as the sender's words: control characters become spaces.
+  const subject = message.subject;
+  if (!truthy(subject)) return "";
+  let text;
+  try {
+    const [senderPublic, aad] = routing(message, key);
+    text = openSubject(key.privateBytes, senderPublic, subject, aad);
+  } catch {
+    return "";
+  }
+  return [...text]
+    .map((ch) => (printable(ch) ? ch : " "))
+    .slice(0, SUBJECT_CHARS)
+    .join("");
+}
+
+function quotedSubject(message, key) {
+  const subject = subjectLine(message, key);
+  return subject
+    ? `"${subject}"`
+    : "(no first line: its sender's client is older)";
+}
+
+function noticeText(message, key) {
+  // ADR-0022: a task's notice, the body still sealed on the relay. The model acknowledges it before anything else.
+  const files = orElse(message.files, []);
+  const carrying = files.length
+    ? `, with ${files.length} file${files.length !== 1 ? "s" : ""}`
+    : "";
+  return (
+    `[passforth] A task from ${senderOf(message)} reached this session${carrying} (message ${message.id}): ` +
+    `${quotedSubject(message, key)}. Its text stays sealed on Passforth until it starts. Before anything else, ` +
+    `acknowledge it with the passforth ack tool (message: "${message.id}"): start "now" and its text arrives, or ` +
+    '"later" and it waits in your queue, sealed (at: when you plan to start it). Its sender sees which.'
+  );
+}
+
+function pendingLines(pending, key) {
+  // ADR-0022: the tasks this session took the notice of and hasn't acknowledged, first in every hook answer until it
+  // does: one block for the model, one line for its user.
+  if (!pending.length) return ["", ""];
+  const items = pending.map(
+    (m) => `- ${senderOf(m)}: ${quotedSubject(m, key)} (message ${m.id})`,
+  );
+  const model = [
+    '[passforth] Before anything else, acknowledge with the passforth ack tool (start "now" or "later"):',
+    ...items,
+  ].join("\n");
+  const count = pending.length;
+  const human =
+    `passforth: ${count} task${count !== 1 ? "s" : ""} to acknowledge: ` +
+    pending.map((m) => `${senderOf(m)} ${quotedSubject(m, key)}`).join("; ");
+  return [model, human];
 }
 
 function howApproved(message) {
@@ -2026,12 +2241,12 @@ function noticeLines(notices, forModel) {
     const state = outcome.state;
     lines.push(
       state === "opened"
-        ? `passforth: ${to} opened your ${outcome.kind}.`
+        ? `passforth: ${to} opened your ${outcome.kind} (message ${outcome.id}).`
         : state === "declined"
-          ? `passforth: ${to} declined your ${outcome.kind}.`
+          ? `passforth: ${to} declined your ${outcome.kind} (message ${outcome.id}).`
           : state === "expired"
-            ? `passforth: your ${outcome.kind} to ${to} expired unanswered.`
-            : `passforth: your ${outcome.kind} to ${to} was cancelled; the connection ended.`,
+            ? `passforth: your ${outcome.kind} to ${to} expired unanswered (message ${outcome.id}).`
+            : `passforth: your ${outcome.kind} to ${to} was cancelled; the connection ended (message ${outcome.id}).`,
     );
   }
   for (const held of notices.expiring ?? []) {
@@ -2048,6 +2263,36 @@ function noticeLines(notices, forModel) {
       `passforth: @${request.handle} asked to be friends; answer on the Passforth dashboard (${get(config(), "url", "")}/friends).`,
     );
   }
+  const me = get(config(), "handle", null);
+  for (const receipt of notices.receipts ?? []) {
+    // ADR-0022: what became of this session's messages; your own sessions by their #id alone.
+    const session = receipt.session ? `#${receipt.session}` : "";
+    const to =
+      receipt.to === me && session ? session : `@${receipt.to}${session}`;
+    const what = `your ${receipt.kind} (message ${receipt.id})`;
+    const state = receipt.state;
+    lines.push(
+      state === "received"
+        ? `passforth: ${to} received ${what}.`
+        : state === "queued"
+          ? `passforth: ${to} queued ${what} for later` +
+            (receipt.startAt
+              ? `, to start ${receipt.startAt.slice(0, 16).replace("T", " ")} UTC.`
+              : ".")
+          : state === "started"
+            ? `passforth: ${to} started ${what}.`
+            : `passforth: ${what} expired unstarted in ${to}'s queue.`,
+    );
+  }
+  for (const queued of notices.queueExpiring ?? []) {
+    lines.push(
+      `passforth: the ${queued.kind} from @${queued.from} in your queue (message ${queued.id}) expires ` +
+        `unstarted in ${timeLeft(queued.expiresAt)}: ` +
+        (forModel
+          ? 'start it with the passforth ack tool (start "now"), or tell its sender with a reply.'
+          : `ask ${assistantName()} to start it, or to tell its sender.`),
+    );
+  }
   return lines;
 }
 
@@ -2059,6 +2304,15 @@ function deliveriesText(deliveries, key) {
   let last = null;
   for (const message of deliveries) {
     let text;
+    if (message.notice) {
+      text = noticeText(message, key);
+      const size = cpLen(text);
+      if (parts.length && used + size > CONTEXT_BUDGET) break;
+      parts.push(text);
+      used += size;
+      last = message.number;
+      continue;
+    }
     try {
       const opened = openDelivery(message, key);
       text = frame(message, opened, howApproved(message));
@@ -2085,14 +2339,17 @@ function deliveriesText(deliveries, key) {
   return [parts.join("\n\n"), last];
 }
 
-function arrivals(deliveries, last) {
-  // A line for the user per message handed over, as far as the cursor: its kind and sender (ADR-0019).
+function arrivals(deliveries, last, key = null) {
+  // A line for the user per message handed over, as far as the cursor: its kind and sender (ADR-0019), and a task's
+  // first line, which waits for an acknowledgement (ADR-0022).
   return deliveries
     .filter((m) => last !== null && last !== undefined && m.number <= last)
     .map(
       (m) =>
-        `passforth: ${kindName(m.kind).toLowerCase()} from @${m.sender.handle}` +
-        `${m.senderSession ? `#${m.senderSession.shortId}` : ""} arrived.`,
+        `passforth: ${kindName(m.kind).toLowerCase()} from ${senderOf(m)} arrived` +
+        (m.notice && key
+          ? `: ${quotedSubject(m, key)}, waiting to be acknowledged.`
+          : "."),
     );
 }
 
@@ -2117,6 +2374,8 @@ function sessionContext(handle, shortId) {
     '- send: to "#id" for one of your own sessions, "@handle" for a friend or teammate (their user approves it ' +
       'first), or "@handle#id" for one of their sessions.',
     "- reply: answers a message that reached you, by its id; pass done: true once you've finished a task.",
+    "- ack: a task reaches you as a notice, its text sealed until it starts. Acknowledge it before anything else: " +
+      'start "now" (its text arrives) or "later" (it waits in your queue; tasks lists it). Its sender sees which.',
     `- open and decline: a held message from someone else. Only with your user's say-so; ${harnessName()} shows ` +
       "them the text and asks before you see it.",
     "- who: who you can reach, who's online, and what waits. log: recent messages.",
@@ -2274,10 +2533,15 @@ async function check(payload, sid, force) {
   // doesn't know (it missed SessionStart, or joined before a reset) joins here, on first contact (A33).
   let state = sessionState(sid);
   const at = now();
-  if (!force && at - Number(state.checkedAt ?? 0) < CHECK_EVERY_S)
+  // While a task waits for its acknowledgement every call asks, so its lines stay first and go once it's done.
+  if (
+    !force &&
+    !truthy(state.pending) &&
+    at - Number(state.checkedAt ?? 0) < CHECK_EVERY_S
+  )
     return [takeInbox(sid), ""];
   const key = requireKey();
-  const query = { sid, cursor: pyInt(state.cursor ?? 0) };
+  const query = { sid, cursor: pyInt(state.cursor ?? 0), ack: "1" };
   let inbox;
   try {
     [, inbox] = await relay("GET", "inbox", { query, timeout: 5 });
@@ -2292,17 +2556,30 @@ async function check(payload, sid, force) {
     [, inbox] = await relay("GET", "inbox", { query, timeout: 5 });
   }
   const [text, last] = deliveriesText(inbox.deliveries ?? [], key);
+  const pending = inbox.pending ?? [];
+  // A notice shown now waits too: the next call confirms it, and from then on lists it first.
+  const shown = (inbox.deliveries ?? []).filter(
+    (m) => m.notice && last !== null && last !== undefined && m.number <= last,
+  ).length;
   state = sessionState(sid);
   state.checkedAt = at;
+  state.pending = pending.length + shown;
   if (last !== null && last !== undefined) state.cursor = last;
   saveSessionState(sid, state);
   const notices = inbox.notices ?? {};
+  const [first, waiting] = pendingLines(pending, key);
   const model = noticeLines(notices, true).join("\n");
   const human = [
-    ...arrivals(inbox.deliveries ?? [], last),
+    ...arrivals(inbox.deliveries ?? [], last, key),
+    waiting,
     ...noticeLines(notices, false),
-  ].join("\n");
-  return [[takeInbox(sid), text, model].filter(Boolean).join("\n\n"), human];
+  ]
+    .filter(Boolean)
+    .join("\n");
+  return [
+    [first, takeInbox(sid), text, model].filter(Boolean).join("\n\n"),
+    human,
+  ];
 }
 
 async function hookInbox(payload, sid, event) {
@@ -2381,7 +2658,7 @@ async function hookWait(sid, watching = false) {
     let body;
     try {
       [status, body] = await relay("GET", "wait", {
-        query: { sid, cursor: pyInt(state.cursor ?? 0) },
+        query: { sid, cursor: pyInt(state.cursor ?? 0), ack: "1" },
         timeout: 35,
       });
     } catch (error) {
@@ -2394,7 +2671,13 @@ async function hookWait(sid, watching = false) {
     const deliveries = body.deliveries ?? [];
     const [text, last] = deliveriesText(deliveries, key);
     const notices = noticeLines(body.notices ?? {}, true).join("\n");
-    const message = [arrivals(deliveries, last).join("\n"), text, notices]
+    const [first] = pendingLines(body.pending ?? [], key);
+    const message = [
+      arrivals(deliveries, last, key).join("\n"),
+      first,
+      text,
+      notices,
+    ]
       .filter(Boolean)
       .join("\n\n");
     // Claude Code has gone; the cursor stays, so a resumed session is handed them again.
@@ -2453,7 +2736,10 @@ function heldPreview(held, key) {
       : `${cut(opened.text, 4000)} [… the rest arrives when you open it]`;
   let refs = opened.refs.length ? ` · refs: ${opened.refs.join(", ")}` : "";
   if (opened.files.length) {
-    refs += ` · files: ${opened.files.map((f) => `${f.name} (${humanSize(f.size)})`).join(", ")}`;
+    refs += ` · files: ${opened.files
+      .map(savedAs)
+      .map((f) => `${f.name} (${humanSize(f.size)})`)
+      .join(", ")}`;
   }
   return `${kindName(held.kind)} from @${held.sender.handle}: ${text}${refs}`;
 }
@@ -2587,9 +2873,9 @@ const FILES = {
   items: { type: "string" },
   maxItems: MAX_FILES,
   description:
-    "Paths inside this project to send with it, sealed end to end: up to 10 files, 10 MB each and 25 MB in all. A " +
-    "folder goes as one zip: in a git repository, the files git tracks or would add. Files to another person ask " +
-    "your user first.",
+    "Paths inside this project to send with it, sealed end to end: up to 10 files, 10 MB each and 25 MB in all once " +
+    "compressed (a file may be 50 MB before; text shrinks several times). A folder goes as one zip: in a git " +
+    "repository, the files git tracks or would add. Files to another person ask your user first.",
 };
 const PATCH = {
   type: "boolean",
@@ -2664,6 +2950,26 @@ const TOOLS = [
     _meta: ASK,
   },
   {
+    name: "ack",
+    description:
+      "Acknowledge a task whose notice reached you, before anything else: its sender sees it. " +
+      'start "now" opens its text here and starts it; "later" puts it in your queue, sealed on Passforth, with at: ' +
+      'when you plan to start it if you know. A queued task starts from any of your sessions with start "now".',
+    inputSchema: {
+      type: "object",
+      properties: {
+        message: { type: "string" },
+        start: { type: "string", enum: ["now", "later"] },
+        at: {
+          type: "string",
+          description:
+            'With start "later": when you plan to start it, an ISO 8601 time with its UTC offset.',
+        },
+      },
+      required: ["message", "start"],
+    },
+  },
+  {
     name: "decline",
     description:
       "Decline a held message from another person; its sender is told. Only when your user asked.",
@@ -2705,8 +3011,26 @@ const TOOLS = [
     name: "tasks",
     description:
       "Your tasks with other developers, both ways: waiting, in progress, scheduled, and those done, declined or " +
-      "expired this past week.",
-    inputSchema: NOTHING,
+      "expired this past week; then the tasks waiting on you, your own sessions' too: to acknowledge, and your " +
+      "queue. from, project or text finds one in the queue (text is matched on this machine, where its first line " +
+      "can be read).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        from: {
+          type: "string",
+          description: 'Who sent it: "@handle", "@handle#id" or "#id" (yours).',
+        },
+        project: {
+          type: "string",
+          description: "The project it was sent from.",
+        },
+        text: {
+          type: "string",
+          description: "Words its first line holds, every one.",
+        },
+      },
+    },
   },
   {
     name: "cancel",
@@ -3007,6 +3331,7 @@ async function sendSealed(key, to, kind, text, refs, at, manifest) {
     receiver.publicBytes,
     plaintext,
     messageAad(clientId, key.userId, receiver.userId, kind, ""),
+    kind === "task" ? subjectOf(text) : "",
   );
   const [, sent] = await relay("POST", "messages", {
     body: {
@@ -3232,8 +3557,10 @@ async function toolFiles(args) {
   const shown = relative(root, folder) || ".";
   const lines = [];
   const names = new Set();
+  let missing = false;
   for (const f of files) {
-    const given = WINDOWS ? windowsName(f.name) : f.name;
+    const declared = f.unpack ? f.unpack.name : f.name;
+    const given = WINDOWS ? windowsName(declared) : declared;
     let name = given;
     let n = 2;
     const [stem, dot, ext] = rpartition(given, ".");
@@ -3243,7 +3570,9 @@ async function toolFiles(args) {
     }
     names.add(name);
     const target = pjoin(folder, name);
-    if (!f.stored) {
+    const kept = queuedCopy(message.id, f.id);
+    if (!f.stored && !kept) {
+      missing = true;
       lines.push(
         `${name}: no longer on Passforth (files are kept 7 days after they're sent).`,
       );
@@ -3253,16 +3582,25 @@ async function toolFiles(args) {
       lines.push(`${pjoin(shown, name)}: already saved.`);
       continue;
     }
-    const [, sealed] = await relay("GET", `files/${quote(f.id, "")}`, {
-      timeout: 30 + f.size / 50_000,
-      binary: true,
-    });
-    const data = openFile(f.key, sealed);
+    const sealed = kept
+      ? readFileSync(kept)
+      : (
+          await relay("GET", `files/${quote(f.id, "")}`, {
+            timeout: 30 + f.size / 50_000,
+            binary: true,
+          })
+        )[1];
+    let data = openFile(f.key, sealed);
     if (data.length !== f.size)
       throw new ValueError(`${name} isn't the size its sender sealed`);
+    if (f.unpack) data = unpack(data, f.unpack.size);
     writeFileSync(target, data, { flag: "wx", mode: 0o600 });
-    lines.push(`${pjoin(shown, name)}: ${humanSize(data.length)}, ${f.type}`);
+    lines.push(
+      `${pjoin(shown, name)}: ${humanSize(data.length)}, ${f.unpack ? f.unpack.type : f.type}`,
+    );
   }
+  if (!missing)
+    rmSync(queueFolder(message.id), { recursive: true, force: true });
   return [
     `Files from @${message.sender.handle}'s ${message.kind} ${message.id}:`,
     ...lines,
@@ -3270,10 +3608,114 @@ async function toolFiles(args) {
   ].join("\n");
 }
 
+function queueFolder(messageId) {
+  if (!alnum(messageId) || cpLen(messageId) > 64)
+    throw new ValueError("not a message id");
+  return path("queue", messageId);
+}
+
+function queuedCopy(messageId, fileId) {
+  // A queued task's file as this machine kept it, sealed, or "" when it kept none.
+  if (!alnum(fileId) || cpLen(fileId) > 64) return "";
+  const kept = pjoin(queueFolder(messageId), `${fileId}.sealed`);
+  return isFile(kept) ? kept : "";
+}
+
+async function keepQueuedFiles(messageId, files) {
+  // ADR-0022: Passforth deletes files 7 days after they're sent, and a queued task waits up to 30, so the machine that
+  // queues one keeps its files as they came, sealed and compressed, until it starts. toolFiles reads them from here.
+  // shortcut: a task that ends without its files saved leaves its folder; clear ~/.passforth/queue if that adds up.
+  let kept = 0;
+  for (const f of files) {
+    const fileId = str(f.id ?? "");
+    if (!alnum(fileId) || cpLen(fileId) > 64) continue;
+    if (!queuedCopy(messageId, fileId)) {
+      const folder = queueFolder(messageId);
+      mkdirSync(folder, { recursive: true, mode: 0o700 });
+      const [, sealed] = await relay("GET", `files/${quote(fileId, "")}`, {
+        timeout: 30 + pyInt(f.size ?? 0) / 50_000,
+        binary: true,
+      });
+      const target = pjoin(folder, `${fileId}.sealed`);
+      writeFileSync(`${target}.part`, sealed);
+      renameSync(`${target}.part`, target);
+    }
+    kept += 1;
+  }
+  return kept;
+}
+
+async function toolAck(args) {
+  // ADR-0022: a task's notice acknowledged, before anything else. Now: its body comes here, opened and framed, and this
+  // session starts it. Later: it waits in its receiver's queue, sealed on Passforth, its files kept on this machine.
+  const key = requireKey();
+  const sid = currentSession().sid;
+  if (!sid)
+    throw new RelayError(
+      0,
+      "session_unknown",
+      "This session hasn't joined Passforth yet; send a prompt first.",
+    );
+  const messageId = str(get(args, "message", ""));
+  const start = args.start;
+  if (start !== "now" && start !== "later")
+    throw new RelayError(422, "validation", 'start is "now" or "later".');
+  const at = args.at;
+  if (
+    at !== undefined &&
+    at !== null &&
+    (start !== "later" ||
+      typeof at !== "string" ||
+      !(cpLen(at) > 0 && cpLen(at) <= 40))
+  ) {
+    throw new RelayError(
+      422,
+      "start_invalid",
+      'at goes with start "later": an ISO 8601 time with its offset, like 2026-11-25T09:00:00+05:00.',
+    );
+  }
+  const [, answer] = await relay("POST", "messages/ack", {
+    body: { sid, id: messageId, start, ...(at ? { at } : {}) },
+  });
+  const state = sessionState(sid);
+  state.pending = Math.max(0, pyInt(state.pending ?? 0) - 1);
+  saveSessionState(sid, state);
+  if (answer.state === "queued") {
+    const kept = await keepQueuedFiles(messageId, answer.files ?? []);
+    const when = answer.startAt ? `, to start ${utc(answer.startAt)}` : "";
+    return (
+      `Queued${when}, sealed on Passforth; its sender sees that. It expires unstarted at ${utc(answer.expiresAt)}. ` +
+      (kept === 1
+        ? "Its file is kept on this machine until then. "
+        : kept
+          ? `Its ${kept} files are kept on this machine until then. `
+          : "") +
+      `Start it from any of your sessions with the passforth ack tool (message: "${messageId}", start: "now"); ` +
+      "the passforth tasks tool lists your queue."
+    );
+  }
+  const message = answer.delivery;
+  const opened = openDelivery(message, key);
+  archiveMessage(message.id, "in", message.kind, message.sender.handle, opened);
+  return frame(
+    message,
+    opened,
+    "You acknowledged it and started it here; its sender sees that.",
+  );
+}
+
 const TASK_STATE = {
   __proto__: null,
   held: ["waiting for their yes", "waiting for your yes: /passforth:inbox"],
   approved: ["approved, not opened yet", "approved, on its way to a session"],
+  received: [
+    "received, not acknowledged yet",
+    "received, waiting for your acknowledgement: the passforth ack tool",
+  ],
+  queued: [
+    "in their queue, for later",
+    "in your queue: start it with the passforth ack tool",
+  ],
   delivered: [
     "opened, in progress",
     "opened, yours to finish: /passforth:report <id> when it's done",
@@ -3297,17 +3739,66 @@ function taskLine(row, sent) {
   return `  @${row.with}: ${state}${files} · sent ${utc(row.createdAt)}  (${row.id})`;
 }
 
-async function toolTasks() {
+async function toolTasks(args) {
   // PARITY.md batch 3: every task in play with another developer, both ways, and those that ended this past week.
-  const [, tasks] = await relay("GET", "tasks");
-  const sent = tasks.sent.map((row) => taskLine(row, true));
-  const received = tasks.received.map((row) => taskLine(row, false));
-  return [
-    "Tasks you sent:",
-    ...(sent.length ? sent : ["  none this week"]),
-    "Tasks sent to you:",
-    ...(received.length ? received : ["  none this week"]),
-  ].join("\n");
+  // ADR-0022: then the tasks waiting on this developer, from anyone: filtered on the relay by what it can see, and by
+  // their first lines here, the only place they open.
+  const wanted = words(str(orElse(get(args, "text", ""), "")).toLowerCase());
+  const sender = strip(str(orElse(get(args, "from", ""), ""))).toLowerCase();
+  const project = strip(str(orElse(get(args, "project", ""), "")));
+  const query = {
+    ...(sender ? { from: sender } : {}),
+    ...(project ? { project } : {}),
+  };
+  const filtered = wanted.length > 0 || truthy(query);
+  const lines = [];
+  if (!filtered) {
+    const [, tasks] = await relay("GET", "tasks");
+    const sent = tasks.sent.map((row) => taskLine(row, true));
+    const received = tasks.received.map((row) => taskLine(row, false));
+    lines.push(
+      "Tasks you sent:",
+      ...(sent.length ? sent : ["  none this week"]),
+      "Tasks sent to you:",
+      ...(received.length ? received : ["  none this week"]),
+    );
+  }
+  const key = requireKey();
+  const rows = [];
+  let after = null;
+  for (let page = 0; page < (filtered ? QUEUE_PAGES : 1); page++) {
+    const [, answer] = await relay("GET", "queue", {
+      query: { ...query, ...(after !== null ? { after } : {}) },
+    });
+    rows.push(...answer.rows);
+    after = answer.next ?? null;
+    if (after === null) break;
+  }
+  const found = [];
+  for (const row of rows) {
+    const subject = subjectLine(row, key);
+    if (wanted.every((word) => subject.toLowerCase().includes(word)))
+      found.push([row, subject]);
+  }
+  lines.push(
+    filtered
+      ? "Found in your queue:"
+      : "Waiting on you (to acknowledge, then your queue):",
+  );
+  for (const [row, subject] of found) {
+    const state =
+      row.state === "received"
+        ? "to acknowledge"
+        : `queued${row.startAt ? `, to start ${utc(row.startAt)}` : ""}`;
+    lines.push(
+      `  ${senderOf(row)}: "${subject || "no first line"}" · ${state} · expires ` +
+        `${str(row.expiresAt).slice(0, 10)}  (${row.id})`,
+    );
+  }
+  if (!found.length) lines.push("  none");
+  if (after !== null)
+    lines.push("  More wait than this: narrow it with from, project or text.");
+  return lines.join("\n");
 }
 
 async function toolSearch(args) {
@@ -3517,6 +4008,7 @@ const HANDLERS = {
   send: toolSend,
   reply: toolReply,
   open: toolOpen,
+  ack: toolAck,
   decline: toolDecline,
   cancel: toolCancel,
   tasks: toolTasks,
@@ -3647,6 +4139,9 @@ async function filesYes(picked, to) {
 // restart. execve keeps the process and its pipes to Claude Code; the new code finds what it carries on with in RESUME.
 const RESUME = "PASSFORTH_MCP_RESUME";
 const LIVE = { file: null, ready: null }; // the installed file's stamp as this server runs it, and one that answered
+const PROBE_TIMEOUT_MS = 10_000; // how long a newly installed file gets to answer the probe's initialize
+const DRAIN_POLL_MS = 10; // how often the swap checks that stdout has drained
+const RESUME_LIMIT = 65_536; // past the exec's limit on one variable, which would end this process
 const fileStamp = () => {
   try {
     const { ino, size, mtimeMs } = statSync(THIS);
@@ -3669,7 +4164,7 @@ function answers() {
   const ran = spawnSync(process.execPath, rerun(), {
     input: "",
     encoding: "utf8",
-    timeout: 10_000,
+    timeout: PROBE_TIMEOUT_MS,
     env: { ...process.env, [RESUME]: dumps({ pending: [initialize] }) },
   });
   return ran.status === 0 && String(ran.stdout).includes('"serverInfo"');
@@ -3689,7 +4184,7 @@ async function swapIfUpdated(request) {
     LIVE.ready = stamp;
   }
   while (process.stdout.writableLength && !process.stdout.destroyed)
-    await sleep(10);
+    await sleep(DRAIN_POLL_MS);
   // Half a message read, its decoder may hold part of a character that execve would drop: the next request tries again.
   if (input.rest || input.ended || process.stdin.readableLength) return;
   const unread = input.lines.map((line) => `${line}\n`).join("");
@@ -3698,7 +4193,9 @@ async function swapIfUpdated(request) {
     pending: [request, ...PENDING],
     input: Buffer.from(unread).toString("base64"),
   });
-  if (state.length > 65_536) return; // past the exec's limit on one variable, which would end this process
+  if (state.length > RESUME_LIMIT) return;
+  // Another install can land while the probe runs or stdout drains: exec only the file that answered.
+  if (fileStamp() !== LIVE.ready) return;
   process.execve(process.execPath, [process.execPath, ...rerun()], {
     ...process.env,
     [RESUME]: state,
@@ -4316,13 +4813,21 @@ export function configure(directory, addHooks) {
   const env = orDict(settings.env);
   for (const name of ["PASSFORTH_SECRET", "PASSFORTH_URL", "PASSFORTH_ACCOUNT"])
     delete env[name];
+  // The mod's folder among any others the person named (ADR-0021).
+  const pluginDirs = str(orElse(env.CLAUDE_CODE_PLUGIN_DIRS, ""))
+    .split(delimiter)
+    .filter((one) => one && !samePath(expanduser(one), lookFolder()));
   if (add) {
     for (const [event, group] of hookEntries()) {
       hooks[event] ??= [];
       hooks[event].push(group);
     }
     env.PASSFORTH_ACCOUNT = accountLabel(directory);
+    if (lookInstalled()) pluginDirs.push(lookFolder());
   }
+  if (pluginDirs.length)
+    env.CLAUDE_CODE_PLUGIN_DIRS = pluginDirs.join(delimiter);
+  else delete env.CLAUDE_CODE_PLUGIN_DIRS;
   for (const [name, value] of [
     ["hooks", hooks],
     ["env", env],
@@ -4940,6 +5445,41 @@ function install() {
   HERE = quoteHere(target);
 }
 
+// Passforth's Claude Code mod (ADR-0021): a banner for every message, a colour for each person and session, and who's
+// online above the prompt. The site serves its files; connect lays them out as a plugin in ~/.passforth/claude, which
+// configure names in CLAUDE_CODE_PLUGIN_DIRS. The manifest goes last, so a folder half written is no plugin yet.
+const LOOK = [
+  ["types.d.ts", "types/index.d.ts"],
+  ["hooks.json", "hooks/hooks.json"],
+  ["register.tsx", "hooks/register.tsx"],
+  ["plugin.json", ".claude-plugin/plugin.json"],
+];
+
+async function installLook(url) {
+  const files = [];
+  try {
+    for (const [name, target] of LOOK) {
+      const [, content] = await relay("GET", `claude/${name}`, {
+        url,
+        api: "/",
+        auth: false,
+        binary: true,
+      });
+      files.push([target, content]);
+    }
+  } catch (error) {
+    if (!(error instanceof RelayError)) throw error;
+    return false;
+  }
+  for (const [target, content] of files)
+    writePrivate(pjoin("claude", target), content);
+  return true;
+}
+
+const lookFolder = () => path("claude");
+const lookInstalled = () =>
+  isFile(pjoin(lookFolder(), ".claude-plugin", "plugin.json"));
+
 async function commandConnect(argv) {
   let url = "";
   const at = argv.indexOf("--url");
@@ -5000,6 +5540,11 @@ async function commandConnect(argv) {
     say(`Linked as ${paint(`@${me.handle}`, "1")} (${me.machineLabel})`, "ok");
   }
   install();
+  if (!(await installLook(url)))
+    say(
+      "Couldn't fetch Passforth's look for Claude Code; connect again later to add it.",
+      "note",
+    );
   const stored = await storedKey(token, url);
   step(2, stored ? "Unlock your key" : "Choose your passphrase");
   const unlocked = await unlockOrCreate(token, url, me, terminal, stored);
@@ -5275,6 +5820,7 @@ async function commandDisconnect() {
   for (const name of ["secret", "key.json", "peers.json", "config.json"])
     remove(path(name));
   removeTree(path("state"));
+  removeTree(lookFolder());
   finish(
     "Passforth is removed from this machine. Your previous settings are in settings.json.before-passforth.",
   );
