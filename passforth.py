@@ -42,7 +42,7 @@ import uuid
 import zipfile
 import zlib
 
-VERSION = "1.19.1"
+VERSION = "1.19.2"
 HOME = os.environ.get("PASSFORTH_HOME") or os.path.join(os.path.expanduser("~"), ".passforth")
 PBKDF2_ITERATIONS = 600_000
 MAX_TEXT_BYTES = 16_384
@@ -1336,6 +1336,10 @@ def hook_start(payload: dict, sid: str) -> int:
     context, notice = check(payload, sid, force=True)
     full = session_context(joined["handle"], joined["shortId"])
     hook_output("SessionStart", "\n\n".join(p for p in [full, context] if p), notice)
+    # The watcher from the start, so a session that hasn't had a turn yet is woken too; each Stop starts a newer one.
+    # shortcut: a task landing in its first wait before the MCP server notes itself comes whole; wait for the note if seen.
+    if inbox_socket():
+        hook_wait(sid)
     return 0
 
 

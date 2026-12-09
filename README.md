@@ -38,12 +38,12 @@ One client in two files that do the same thing and share `~/.passforth`. The plu
 
 - **An MCP server** over stdio, with the tools send, reply, open, ack, decline, files, who, log, search, tasks, cancel, login, status and logout, and prompts for the common steps.
 - **Hooks:**
-  - SessionStart joins the session and adds Passforth's instructions to its context.
+  - SessionStart joins the session and adds Passforth's instructions to its context. On Claude Code 2.1.228 or later it also starts the watcher Stop starts, so a session that hasn't had a turn yet is woken when a message arrives.
   - UserPromptSubmit and PostToolUse deliver messages that have arrived, each with a line for you naming its kind and sender. A task comes first as a notice with its first line, and stays at the top until the session acknowledges it: started now, or queued for later, which its sender sees.
   - PreToolUse, before open, send and reply, shows you the message, or the files about to go, in Claude Code's permission prompt.
   - Stop waits for messages in the background and wakes the session when one arrives. On Claude Code 2.1.228 or later it starts a watcher that waits as long as Claude Code runs and posts each message into the session's own inbox, where you see it arrive; before that, it waits up to 55 minutes at a time.
   - SessionEnd tells the relay the session has ended.
-- **Commands it starts:** `git`, for a folder's tracked files when you send a folder, a patch of uncommitted changes when you send one, and the branch name when you've turned branch sharing on. Its Stop hook starts the client itself as the watcher (`watch`), which ends when Claude Code does. Run in a terminal, its connect and disconnect commands also run `claude mcp` to take out a server an earlier connect added.
+- **Commands it starts:** `git`, for a folder's tracked files when you send a folder, a patch of uncommitted changes when you send one, and the branch name when you've turned branch sharing on. Its SessionStart and Stop hooks start the client itself as the watcher (`watch`), which ends when Claude Code does. Run in a terminal, its connect and disconnect commands also run `claude mcp` to take out a server an earlier connect added.
 
 ## What it sends and fetches
 

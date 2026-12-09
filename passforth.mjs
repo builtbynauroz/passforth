@@ -65,7 +65,7 @@ import { isatty } from "node:tty";
 import { fileURLToPath } from "node:url";
 import { deflateRawSync, gunzipSync, gzipSync } from "node:zlib";
 
-export const VERSION = "1.19.1";
+export const VERSION = "1.19.2";
 // Windows' own behaviour (ADR-0017): exec-form hooks, no POSIX tools, double-quoted commands. PASSFORTH_PLATFORM is
 // there only so tests can drive those paths on macOS and Linux.
 export const WINDOWS =
@@ -2546,6 +2546,9 @@ async function hookStart(payload, sid) {
     [full, context].filter(Boolean).join("\n\n"),
     notice,
   );
+  // The watcher from the start, so a session that hasn't had a turn yet is woken too; each Stop starts a newer one.
+  // shortcut: a task landing in its first wait before the MCP server notes itself comes whole; wait for the note if seen.
+  if (inboxSocket()) await hookWait(sid);
   return 0;
 }
 
@@ -5978,7 +5981,7 @@ export async function main(argv) {
   }
   if (argv[0] === "mcp") return mcp();
   if (argv[0] === "hook" && argv.length > 1) return hook(argv[1]);
-  // The watcher the Stop hook starts (ADR-0019).
+  // The watcher SessionStart and the Stop hook start (ADR-0019).
   if (argv[0] === "watch" && argv.length > 1 && inboxSocket())
     return hookWait(argv[1], true);
   const command = COMMANDS[argv[0]];
